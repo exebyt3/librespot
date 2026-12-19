@@ -76,6 +76,52 @@ mod recovery_tests {
     }
 
     #[tokio::test]
+    async fn stream_continues_across_pages_and_reconnect_without_stealing_manual_rows() {
+        let mut player = state("speaker", 10);
+        let mut base = context("dj", 0);
+        base.pages[0].tracks.truncate(5);
+        let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
+        player.update_context(base, ContextType::Default).unwrap();
+        player.stream = Some(sender.clone());
+        player.set_current_track(0).unwrap();
+        player.reset_playback_to_position(None).unwrap();
+        player.add_to_queue(
+            ProvidedTrack {
+                uri: format!("spotify:track:{:022}", 999),
+                ..Default::default()
+            },
+            true,
+        );
+        player.report_stream(true);
+        let first = events.try_recv().unwrap();
+        assert_eq!(first.remaining, 4);
+        assert!(!first.can_jump);
+        let mut page = context("dj", 5).pages.remove(0);
+        page.tracks.truncate(5);
+        page.tracks[0]
+            .metadata
+            .insert("dj.jump_target".into(), "true".into());
+        player.fill_context_from_page(page).unwrap();
+        player.fill_up_next_tracks().unwrap();
+        player.report_stream(false);
+        let update = events.try_recv().unwrap();
+        assert_eq!(update.remaining, 9);
+        assert!(update.can_jump);
+        assert!(update.started.is_none());
+        let mut replacement = state("reconnected", 10);
+        replacement.restore_playback(&player);
+        assert!(replacement.owns_stream(&sender));
+        assert!(!replacement.owns_stream(&tokio::sync::mpsc::unbounded_channel().0));
+        assert!(replacement.prepare_jump());
+        replacement.next_track().unwrap();
+        assert!(replacement.player().track.is_queue());
+        replacement.next_track().unwrap();
+        assert_eq!(replacement.player().track.uid, "occurrence-5");
+        replacement.reset_context(ResetContext::Completely);
+        assert!(!replacement.owns_stream(&sender));
+    }
+
+    #[tokio::test]
     async fn reconnect_preserves_exact_playback_without_copying_device_state() {
         for shuffle in [false, true] {
             let mut old = state("old", 10);
@@ -217,6 +263,7 @@ pub(super) struct ConnectState {
     /// the entire state that is updated to the remote server
     request: PutStateRequest,
 
+    pub(crate) stream: Option<crate::StreamSender>,
     unavailable_uri: Vec<String>,
 
     active_since: Option<SystemTime>,
@@ -248,6 +295,7 @@ impl ConnectState {
         *self.player_mut() = previous.player().clone();
         self.set_session_id(session_id);
         self.unavailable_uri.clone_from(&previous.unavailable_uri);
+        self.stream.clone_from(&previous.stream);
         self.queue_count = previous.queue_count;
         self.active_context = previous.active_context;
         self.fill_up_context = previous.fill_up_context;
@@ -337,6 +385,7 @@ impl ConnectState {
 
     fn reset(&mut self) {
         self.set_active(false);
+        self.stream = None;
         self.queue_count = 0;
 
         // preserve the session_id

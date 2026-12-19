@@ -260,6 +260,8 @@ enum SpircCommand {
     Activate,
     Transfer(Option<TransferRequest>),
     Load(LoadRequest),
+    AppendStream(crate::StreamSender, Box<ContextPage>),
+    JumpStream(crate::StreamSender),
     AddToQueue(SpotifyUri),
     ClearQueue,
     RemoveNextTrack { index: usize, uri: SpotifyUri },
@@ -651,6 +653,25 @@ impl Spirc {
     /// the update is ignored.
     pub fn set_position_ms(&self, position_ms: u32) -> Result<(), Error> {
         Ok(self.commands.send(SpircCommand::SetPosition(position_ms))?)
+    }
+
+    /// Extend a running stream without restarting playback or queuing
+    /// tracks as manual additions. Stale stream commands are ignored.
+    pub fn append_stream(
+        &self,
+        sender: &crate::StreamSender,
+        page: ContextPage,
+    ) -> Result<(), Error> {
+        Ok(self
+            .commands
+            .send(SpircCommand::AppendStream(sender.clone(), Box::new(page)))?)
+    }
+
+    /// Skip to the next DJ jump target in this stream.
+    pub fn jump_stream(&self, sender: &crate::StreamSender) -> Result<(), Error> {
+        Ok(self
+            .commands
+            .send(SpircCommand::JumpStream(sender.clone()))?)
     }
 
     /// Load a new context and replace the current.
@@ -1110,6 +1131,23 @@ impl SpircTask {
             SpircCommand::RepeatTrack(repeat) => self.handle_repeat_track(repeat),
             SpircCommand::SetPosition(position) => self.handle_seek(position),
             SpircCommand::Load(command) => self.handle_load(command, None, None).await?,
+            SpircCommand::AppendStream(sender, page) => {
+                if !self.connect_state.owns_stream(&sender) {
+                    return Ok(());
+                }
+                self.connect_state.fill_context_from_page(*page)?;
+                self.connect_state.fill_up_next_tracks()?;
+                self.connect_state.update_restrictions();
+                self.connect_state.report_stream(false);
+                self.publish_active_state(Some(PlayerUpdateReason::QueueChanged));
+                self.emit_set_queue_event();
+            }
+            SpircCommand::JumpStream(sender) => {
+                if self.connect_state.owns_stream(&sender) && self.connect_state.prepare_jump() {
+                    self.handle_next(None)?;
+                    self.handle_play();
+                }
+            }
             SpircCommand::AddToQueue(uri) => self.handle_add_to_queue(uri).await,
             SpircCommand::ClearQueue => {
                 self.connect_state.clear_queue()?;
@@ -1124,6 +1162,7 @@ impl SpircTask {
     }
 
     fn handle_player_event(&mut self, event: PlayerEvent) -> Result<(), Error> {
+        let playing = matches!(event, PlayerEvent::Playing { .. });
         let player_update_reason = match &event {
             PlayerEvent::TrackChanged { .. } => Some(PlayerUpdateReason::TrackChanged),
             PlayerEvent::Playing { .. }
@@ -1281,6 +1320,9 @@ impl SpircTask {
             // sync play_status now instead of waiting on the debounced notify()
             self.connect_state.set_status(&self.play_status);
             self.publish_active_state(player_update_reason);
+            if playing {
+                self.connect_state.report_stream(true);
+            }
         }
 
         Ok(())
@@ -1588,6 +1630,7 @@ impl SpircTask {
             }
             Unknown(unknown) => Err(SpircError::UnknownEndpoint(unknown))?,
             // implicit update of the connect_state
+            UpdateContext(_) if self.connect_state.stream.is_some() => return Ok(()),
             UpdateContext(update_context) => {
                 if matches!(update_context.context.uri, Some(ref uri) if uri != self.connect_state.context_uri())
                 {
@@ -1705,6 +1748,7 @@ impl SpircTask {
     }
 
     fn handle_transfer(&mut self, mut transfer: TransferState) -> Result<(), Error> {
+        self.connect_state.stream = None;
         let mut ctx_uri = match transfer.current_session.context.uri {
             None => Err(SpircError::NoUri("transfer context"))?,
             // can apparently happen when a state is transferred and was started with "uris" via the api
@@ -1888,6 +1932,9 @@ impl SpircTask {
         page: Option<ContextPage>,
         fallback_index: Option<usize>,
     ) -> Result<(), Error> {
+        if self.connect_state.stream.is_some() {
+            self.connect_state.reset_context(ResetContext::Completely);
+        }
         self.connect_state
             .reset_context(if let PlayContext::Uri(ref uri) = cmd.context {
                 ResetContext::WhenDifferent(uri)
@@ -1904,6 +1951,14 @@ impl SpircTask {
                     .await?
             }
             PlayContext::Tracks(tracks) => self.load_context_from_tracks(tracks)?,
+            PlayContext::Stream(context, sender) => {
+                self.context_resolver.clear();
+                self.connect_state
+                    .update_context(*context, ContextType::Default)?;
+                self.connect_state.stream = Some(sender);
+                self.player.emit_shuffle_changed_event(false);
+                self.player.emit_repeat_changed_event(false, false);
+            }
         }
 
         let cmd_options = cmd.options;
@@ -2146,17 +2201,29 @@ impl SpircTask {
     }
 
     fn handle_shuffle(&mut self, shuffle: bool) -> Result<(), Error> {
+        if self.connect_state.stream.is_some() {
+            self.player.emit_shuffle_changed_event(false);
+            return Ok(());
+        }
         self.player.emit_shuffle_changed_event(shuffle);
         self.connect_state.handle_shuffle(shuffle)
     }
 
     fn handle_repeat_context(&mut self, repeat: bool) -> Result<(), Error> {
+        if self.connect_state.stream.is_some() {
+            self.player.emit_repeat_changed_event(false, false);
+            return Ok(());
+        }
         self.player
             .emit_repeat_changed_event(repeat, self.connect_state.repeat_track());
         self.connect_state.handle_set_repeat_context(repeat)
     }
 
     fn handle_repeat_track(&mut self, repeat: bool) {
+        if self.connect_state.stream.is_some() {
+            self.player.emit_repeat_changed_event(false, false);
+            return;
+        }
         self.player
             .emit_repeat_changed_event(self.connect_state.repeat_context(), repeat);
         self.connect_state.set_repeat_track(repeat);
@@ -2267,6 +2334,9 @@ impl SpircTask {
     }
 
     fn add_autoplay_resolving_when_required(&mut self) {
+        if self.connect_state.stream.is_some() {
+            return;
+        }
         let require_load_new = !self
             .connect_state
             .has_next_tracks(Some(CONTEXT_FETCH_THRESHOLD))
@@ -2374,7 +2444,7 @@ impl SpircTask {
             .ok_or(SpircError::NoUri("playlist modification"))?;
         let uri = String::from_utf8(uri)?;
 
-        if self.connect_state.context_uri() != &uri {
+        if self.connect_state.stream.is_some() || self.connect_state.context_uri() != &uri {
             debug!(
                 "ignoring playlist modification update for playlist <{uri}>, because it isn't the current context"
             );

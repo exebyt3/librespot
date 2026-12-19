@@ -325,6 +325,50 @@ impl<'ct> ConnectState {
         }
     }
 
+    pub fn owns_stream(&self, sender: &crate::StreamSender) -> bool {
+        self.stream
+            .as_ref()
+            .is_some_and(|active| active.same_channel(sender))
+    }
+
+    fn jump_index(&self) -> Option<usize> {
+        self.next_tracks().iter().position(|t| {
+            t.is_context()
+                && t.metadata
+                    .get("dj.jump_target")
+                    .is_some_and(|v| v == "true")
+        })
+    }
+
+    pub fn report_stream(&self, playing: bool) {
+        let Some(sender) = &self.stream else { return };
+        let started = self
+            .player()
+            .track
+            .as_ref()
+            .filter(|t| playing && t.is_context())
+            .map(|t| t.uri.clone());
+        let _ = sender.send(crate::StreamProgress {
+            started,
+            remaining: self.next_tracks().iter().filter(|t| t.is_context()).count(),
+            can_jump: self.jump_index().is_some(),
+        });
+    }
+
+    // Only skip rows in the current segment, not manual additions. The
+    // ordinary next transition will consume the first remaining row.
+    pub fn prepare_jump(&mut self) -> bool {
+        let Some(index) = self.jump_index() else {
+            return false;
+        };
+        for i in (0..index).rev() {
+            if !self.next_tracks()[i].is_queue() {
+                self.next_tracks_mut().remove(i);
+            }
+        }
+        true
+    }
+
     pub fn fill_up_next_tracks(&mut self) -> Result<(), Error> {
         let ctx = self.get_context(self.fill_up_context)?;
         let mut new_index = ctx.index.track as usize;

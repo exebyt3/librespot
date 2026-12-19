@@ -23,6 +23,7 @@ impl Deref for LoadRequest {
 pub(super) enum PlayContext {
     Uri(String),
     Tracks(Vec<String>),
+    Stream(Box<crate::protocol::context::Context>, StreamSender),
 }
 
 /// The parameters for creating a load request
@@ -82,7 +83,37 @@ impl From<ContextPlayerOptionOverrides> for Options {
     }
 }
 
+/// One ordered stream's playback notifications. Channel identity also guards
+/// against a late append after a new start of the very same context URI.
+pub type StreamSender = tokio::sync::mpsc::UnboundedSender<StreamProgress>;
+
+/// Player feedback for a client that supplies successive context pages.
+pub struct StreamProgress {
+    /// A context track that started playing, never a queued or prefetched track.
+    pub started: Option<String>,
+    /// Upcoming context tracks, excluding the listener's manual queue.
+    pub remaining: usize,
+    /// Whether there is another server-defined jump target in the queue.
+    pub can_jump: bool,
+}
+
 impl LoadRequest {
+    /// Play an ordered, client-paged context. No automatic radio, shuffle or
+    /// repeat. Feed it through `Spirc::append_stream` with the same sender.
+    pub fn from_stream(
+        context: crate::protocol::context::Context,
+        progress: StreamSender,
+        start_playing: bool,
+    ) -> Self {
+        Self {
+            context: PlayContext::Stream(Box::new(context), progress),
+            options: LoadRequestOptions {
+                start_playing,
+                ..Default::default()
+            },
+        }
+    }
+
     /// Create a load request from a `context_uri`
     ///
     /// For supported `context_uri` see [`SpClient::get_context`](librespot_core::spclient::SpClient::get_context)

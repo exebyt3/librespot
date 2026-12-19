@@ -1,0 +1,14 @@
+name: Paged playback
+on:
+  push:
+    branches: [spotifast-stream]
+permissions:
+  contents: read
+jobs:
+  connect:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --locked -p librespot-connect --no-default-features --features rustls-tls-native-roots --lib

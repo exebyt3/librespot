@@ -20,6 +20,7 @@ impl ConnectState {
         let is_paused = self.is_pause();
         let is_playing = self.is_playing();
 
+        let stream = self.stream.is_some();
         let player = self.player_mut();
         if let Some(restrictions) = player.restrictions.as_mut() {
             if is_playing {
@@ -46,7 +47,11 @@ impl ConnectState {
                 restrictions.disallow_skipping_prev_reasons.clear();
             }
 
-            if player.track.is_autoplay() {
+            if stream {
+                restrictions.disallow_toggling_shuffle_reasons = vec!["dj-disallow".into()];
+                restrictions.disallow_toggling_repeat_context_reasons = vec!["dj-disallow".into()];
+                restrictions.disallow_toggling_repeat_track_reasons = vec!["dj-disallow".into()];
+            } else if player.track.is_autoplay() {
                 restrictions.disallow_toggling_shuffle_reasons = vec![AUTOPLAY.to_string()];
                 restrictions.disallow_toggling_repeat_context_reasons = vec![AUTOPLAY.to_string()];
                 restrictions.disallow_toggling_repeat_track_reasons = vec![AUTOPLAY.to_string()];
