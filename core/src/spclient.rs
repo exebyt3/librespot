@@ -811,6 +811,16 @@ impl SpClient {
             .await
     }
 
+    /// Follow a Lexicon continuation exactly as supplied. Its request ID
+    /// already identifies the page; don't append client metrics or salt.
+    pub async fn get_lexicon_page(&self, path: &str) -> SpClientResult {
+        if !path.starts_with("/lexicon-session-provider/") {
+            return Err(Error::invalid_argument("invalid Lexicon path"));
+        }
+        self.request_with_options(&Method::GET, path, None, None, &NO_METRICS_AND_SALT)
+            .await
+    }
+
     pub async fn get_next_page(&self, next_page_uri: &str) -> SpClientResult {
         let endpoint = next_page_uri.trim_start_matches("hm:/");
         self.request_as_json(&Method::GET, endpoint, None, None)

@@ -1890,6 +1890,11 @@ impl SpircTask {
         self.player.stop();
         self.connect_state.update_position(0, self.now_ms());
         self.connect_state.clear_next_tracks();
+        // Unlike an album, a radio programme cannot wrap to its first page.
+        if self.connect_state.stream.take().is_some() {
+            self.connect_state.reset_context(ResetContext::Completely);
+            return;
+        }
 
         if let Err(why) = self.connect_state.reset_playback_to_position(None) {
             warn!("failed filling up next_track during stopping: {why}")
