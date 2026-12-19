@@ -76,6 +76,32 @@ mod recovery_tests {
     }
 
     #[tokio::test]
+    async fn full_manual_queue_neither_loses_nor_requests_hidden_segments() {
+        let mut player = state("speaker", 10);
+        let mut base = context("dj", 0);
+        base.pages[0].tracks.truncate(15);
+        let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
+        player.update_context(base, ContextType::Default).unwrap();
+        player.stream = Some(sender);
+        player.set_current_track(0).unwrap();
+        player.reset_playback_to_position(None).unwrap();
+        for _ in 0..SPOTIFY_MAX_NEXT_TRACKS_SIZE {
+            player.add_to_queue(
+                ProvidedTrack {
+                    uri: format!("spotify:track:{:022}", 999),
+                    ..Default::default()
+                },
+                true,
+            );
+        }
+        player.report_stream(false);
+        assert_eq!(events.try_recv().unwrap().remaining, 14);
+        player.clear_queue().unwrap();
+        assert_eq!(player.next_tracks().len(), 14);
+        assert_eq!(player.next_tracks()[0].uid, "occurrence-1");
+    }
+
+    #[tokio::test]
     async fn stream_continues_across_pages_and_reconnect_without_stealing_manual_rows() {
         let mut player = state("speaker", 10);
         let mut base = context("dj", 0);

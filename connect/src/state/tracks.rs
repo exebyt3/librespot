@@ -348,9 +348,14 @@ impl<'ct> ConnectState {
             .as_ref()
             .filter(|t| playing && t.is_context())
             .map(|t| t.uri.clone());
+        // A full manual queue can hide the entire next page. It is still
+        // buffered: reporting zero here would keep requesting pages forever.
+        let unpublished = self.context.as_ref().map_or(0, |ctx| {
+            ctx.tracks.len().saturating_sub(ctx.index.track as usize)
+        });
         let _ = sender.send(crate::StreamProgress {
             started,
-            remaining: self.next_tracks().iter().filter(|t| t.is_context()).count(),
+            remaining: unpublished + self.next_tracks().iter().filter(|t| t.is_context()).count(),
             can_jump: self.jump_index().is_some(),
         });
     }
@@ -532,8 +537,16 @@ impl<'ct> ConnectState {
             next_tracks.push(track)
         }
 
+        let mut displaced = 0;
         while next_tracks.len() > SPOTIFY_MAX_NEXT_TRACKS_SIZE {
-            next_tracks.pop();
+            if next_tracks.pop().is_some_and(|t| t.is_context()) {
+                displaced += 1;
+            }
+        }
+        if self.stream.is_some()
+            && let Some(ctx) = self.context.as_mut()
+        {
+            ctx.index.track = ctx.index.track.saturating_sub(displaced);
         }
 
         if rev_update {

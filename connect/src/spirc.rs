@@ -1937,15 +1937,13 @@ impl SpircTask {
         page: Option<ContextPage>,
         fallback_index: Option<usize>,
     ) -> Result<(), Error> {
-        if self.connect_state.stream.is_some() {
-            self.connect_state.reset_context(ResetContext::Completely);
-        }
-        self.connect_state
-            .reset_context(if let PlayContext::Uri(ref uri) = cmd.context {
+        let reset = match &cmd.context {
+            PlayContext::Uri(uri) if self.connect_state.stream.is_none() => {
                 ResetContext::WhenDifferent(uri)
-            } else {
-                ResetContext::Completely
-            });
+            }
+            _ => ResetContext::Completely,
+        };
+        self.connect_state.reset_context(reset);
 
         self.connect_state.reset_options();
 
@@ -2038,6 +2036,7 @@ impl SpircTask {
 
         if self.connect_state.current_track(MessageField::is_some) {
             self.load_track(cmd_options.start_playing, cmd_options.seek_to)?;
+            self.connect_state.report_stream(false);
         } else {
             info!("No active track, stopping");
             self.handle_stop()
