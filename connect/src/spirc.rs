@@ -182,8 +182,10 @@ pub struct PlayerUpdateEvent {
     pub reason: PlayerUpdateReason,
 }
 
+const DJ_URI: &str = "spotify:playlist:37i9dQZF1EYkqdzj48dyYq";
+
 fn dj_response(context: &Context) -> bool {
-    context.uri() == "spotify:playlist:37i9dQZF1EYkqdzj48dyYq"
+    context.uri() == DJ_URI
         && (context.metadata.contains_key("interactivity_response")
             || context
                 .pages
@@ -239,6 +241,7 @@ struct SpircTask {
     cluster_update_sender: broadcast::Sender<ClusterUpdateEvent>,
     queue_update_sender: broadcast::Sender<QueueUpdateEvent>,
     dj_sender: broadcast::Sender<Context>,
+    dj_active: watch::Sender<Option<Cluster>>,
     player_state_sender: watch::Sender<Option<PlayerState>>,
     cluster_state_sender: watch::Sender<ClusterState>,
     queue_list_sender: watch::Sender<QueueList>,
@@ -303,6 +306,7 @@ pub struct Spirc {
     cluster_update_sender: broadcast::Sender<ClusterUpdateEvent>,
     queue_update_sender: broadcast::Sender<QueueUpdateEvent>,
     dj_sender: broadcast::Sender<Context>,
+    dj_active: watch::Sender<Option<Cluster>>,
     player_state_sender: watch::Sender<Option<PlayerState>>,
     cluster_state_sender: watch::Sender<ClusterState>,
     queue_list_sender: watch::Sender<QueueList>,
@@ -471,6 +475,7 @@ impl Spirc {
 
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let (dj_sender, _) = broadcast::channel(8);
+        let (dj_active, _) = watch::channel(None);
         let (player_update_sender_tx, _) = broadcast::channel(UPDATE_EVENT_CHANNEL_CAPACITY);
         let (cluster_update_sender_tx, _) = broadcast::channel(UPDATE_EVENT_CHANNEL_CAPACITY);
         let (queue_update_sender_tx, _) = broadcast::channel(UPDATE_EVENT_CHANNEL_CAPACITY);
@@ -525,6 +530,7 @@ impl Spirc {
             cluster_update_sender: cluster_update_sender_tx.clone(),
             queue_update_sender: queue_update_sender_tx.clone(),
             dj_sender: dj_sender.clone(),
+            dj_active: dj_active.clone(),
             player_state_sender: player_state_sender_tx.clone(),
             cluster_state_sender: cluster_state_sender_tx.clone(),
             queue_list_sender: queue_list_sender_tx.clone(),
@@ -545,6 +551,7 @@ impl Spirc {
             cluster_update_sender: cluster_update_sender_tx,
             queue_update_sender: queue_update_sender_tx,
             dj_sender,
+            dj_active,
             player_state_sender: player_state_sender_tx,
             cluster_state_sender: cluster_state_sender_tx,
             queue_list_sender: queue_list_sender_tx,
@@ -564,6 +571,11 @@ impl Spirc {
         };
 
         Ok((spirc, task.run()))
+    }
+
+    /// The last DJ state confirmed by Connect, not an optimistic local queue.
+    pub fn watch_dj(&self) -> watch::Receiver<Option<Cluster>> {
+        self.dj_active.subscribe()
     }
 
     /// Receive the DJ service's acknowledgement and requested segments. The
@@ -1969,6 +1981,7 @@ impl SpircTask {
         page: Option<ContextPage>,
         fallback_index: Option<usize>,
     ) -> Result<(), Error> {
+        self.dj_active.send_replace(None);
         let reset = match &cmd.context {
             PlayContext::Uri(uri) if self.connect_state.stream.is_none() => {
                 ResetContext::WhenDifferent(uri)
@@ -2596,10 +2609,26 @@ impl SpircTask {
 
         self.connect_state.set_now(self.now_ms() as u64);
 
-        self.connect_state
-            .send_state(&self.session)
-            .await
-            .map(|_| ())
+        // A newly activated queue is published locally before Spotify knows
+        // which device, session and segment should receive a DJ reply.
+        use protobuf::Message;
+        let active =
+            self.connect_state.is_active() && self.connect_state.player().context_uri == DJ_URI;
+        if !active {
+            self.dj_active
+                .send_if_modified(|value| value.take().is_some());
+        }
+        let bytes = self.connect_state.send_state(&self.session).await?;
+        if active {
+            let confirmed = Cluster::parse_from_bytes(&bytes).ok().filter(|cluster| {
+                cluster.active_device_id == self.session.device_id()
+                    && cluster.player_state.context_uri == DJ_URI
+                    && cluster.player_state.track.uri == self.connect_state.player().track.uri
+                    && cluster.player_state.track.metadata.contains_key("segment")
+            });
+            self.dj_active.send_replace(confirmed);
+        }
+        Ok(())
     }
 
     fn set_volume(&mut self, volume: u16) {
@@ -2646,6 +2675,9 @@ impl SpircTask {
 
     /// Local echo of an activation change, same rationale as `set_volume`'s
     fn publish_local_activation(&mut self, active: bool) {
+        if !active {
+            self.dj_active.send_replace(None);
+        }
         let (device_id, info) = self.own_device_info(active);
         let new_active_device_id = active.then(|| device_id.clone());
 
