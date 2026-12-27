@@ -182,6 +182,16 @@ pub struct PlayerUpdateEvent {
     pub reason: PlayerUpdateReason,
 }
 
+fn dj_response(context: &Context) -> bool {
+    context.uri() == "spotify:playlist:37i9dQZF1EYkqdzj48dyYq"
+        && (context.metadata.contains_key("interactivity_response")
+            || context
+                .pages
+                .iter()
+                .flat_map(|page| &page.tracks)
+                .any(|track| track.metadata.contains_key("idj_request_id")))
+}
+
 struct SpircTask {
     disconnected_playback: Arc<Mutex<Option<Arc<PlaybackSnapshot>>>>,
     player: Arc<Player>,
@@ -228,6 +238,7 @@ struct SpircTask {
     player_update_sender: broadcast::Sender<PlayerUpdateEvent>,
     cluster_update_sender: broadcast::Sender<ClusterUpdateEvent>,
     queue_update_sender: broadcast::Sender<QueueUpdateEvent>,
+    dj_sender: broadcast::Sender<Context>,
     player_state_sender: watch::Sender<Option<PlayerState>>,
     cluster_state_sender: watch::Sender<ClusterState>,
     queue_list_sender: watch::Sender<QueueList>,
@@ -291,6 +302,7 @@ pub struct Spirc {
     player_update_sender: broadcast::Sender<PlayerUpdateEvent>,
     cluster_update_sender: broadcast::Sender<ClusterUpdateEvent>,
     queue_update_sender: broadcast::Sender<QueueUpdateEvent>,
+    dj_sender: broadcast::Sender<Context>,
     player_state_sender: watch::Sender<Option<PlayerState>>,
     cluster_state_sender: watch::Sender<ClusterState>,
     queue_list_sender: watch::Sender<QueueList>,
@@ -458,6 +470,7 @@ impl Spirc {
         let _ = session.login5().auth_token().await?;
 
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let (dj_sender, _) = broadcast::channel(8);
         let (player_update_sender_tx, _) = broadcast::channel(UPDATE_EVENT_CHANNEL_CAPACITY);
         let (cluster_update_sender_tx, _) = broadcast::channel(UPDATE_EVENT_CHANNEL_CAPACITY);
         let (queue_update_sender_tx, _) = broadcast::channel(UPDATE_EVENT_CHANNEL_CAPACITY);
@@ -511,6 +524,7 @@ impl Spirc {
             player_update_sender: player_update_sender_tx.clone(),
             cluster_update_sender: cluster_update_sender_tx.clone(),
             queue_update_sender: queue_update_sender_tx.clone(),
+            dj_sender: dj_sender.clone(),
             player_state_sender: player_state_sender_tx.clone(),
             cluster_state_sender: cluster_state_sender_tx.clone(),
             queue_list_sender: queue_list_sender_tx.clone(),
@@ -530,6 +544,7 @@ impl Spirc {
             player_update_sender: player_update_sender_tx,
             cluster_update_sender: cluster_update_sender_tx,
             queue_update_sender: queue_update_sender_tx,
+            dj_sender,
             player_state_sender: player_state_sender_tx,
             cluster_state_sender: cluster_state_sender_tx,
             queue_list_sender: queue_list_sender_tx,
@@ -549,6 +564,12 @@ impl Spirc {
         };
 
         Ok((spirc, task.run()))
+    }
+
+    /// Receive the DJ service's acknowledgement and requested segments. The
+    /// application owns the streamed DJ context, not the playlist resolver.
+    pub fn dj_replies(&self) -> broadcast::Receiver<Context> {
+        self.dj_sender.subscribe()
     }
 
     /// Safely shutdowns the spirc.
@@ -1629,6 +1650,17 @@ impl SpircTask {
                 Err(SpircError::NoData)?
             }
             Unknown(unknown) => Err(SpircError::UnknownEndpoint(unknown))?,
+            // The first Play is only the DJ talking, often with the *old*
+            // queue. Never let this command load an unrelated playlist or
+            // interrupt the user's music after a request has been cancelled.
+            Play(play) if dj_response(&play.context) => {
+                let _ = self.dj_sender.send(play.context);
+                return Ok(());
+            }
+            UpdateContext(update) if dj_response(&update.context) => {
+                let _ = self.dj_sender.send(update.context);
+                return Ok(());
+            }
             // implicit update of the connect_state
             UpdateContext(_) if self.connect_state.stream.is_some() => return Ok(()),
             UpdateContext(update_context) => {
